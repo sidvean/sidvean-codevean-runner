@@ -56,6 +56,10 @@ def _run(command: list[str], cwd: Path, stdin: str, timeout: int) -> dict:
     return _result(completed.returncode, completed.stdout, completed.stderr)
 
 
+@app.get("/")
+def root():
+    return {"service": "codevean-runner", "status": "ok"}
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
