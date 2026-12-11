@@ -6,7 +6,8 @@ RUN apt-get update \
     && useradd --uid 1000 --create-home --shell /usr/sbin/nologin runner
 
 WORKDIR /app
-RUN pip install --no-cache-dir fastapi uvicorn
+RUN pip install --no-cache-dir fastapi uvicorn google-auth
+requests
 COPY --chown=1000:1000 main.py /app/main.py
 
 ENV PORT=7860
