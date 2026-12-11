@@ -1,17 +1,28 @@
+from collections import deque
 import hmac
 import os
 import subprocess
 import tempfile
+import threading
+import time
 from typing import Dict
 from fastapi import FastAPI, Header, HTTPException
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Codevean Runner")
-RUNNER_SECRET = os.environ.get("RUNNER_SECRET", "")
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+RUNNER_SECRET = os.environ.get("RUNNER_SECRET", "").strip()
 MAX_OUTPUT_CHARS = 65_536
 MAX_FILES = 40
 MAX_TOTAL_BYTES = 512 * 1024
+MAX_RUNS_PER_MINUTE = 20
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+_google_req = google_requests.Request()
+_rate_lock = threading.Lock()
+_user_run_times: Dict[str, deque] = {}
 
 
 class RunRequest(BaseModel):
@@ -20,6 +31,42 @@ class RunRequest(BaseModel):
     files: Dict[str, str] = Field(default_factory=dict)
     entry: str = Field(default="", max_length=256)
     stdin: str = Field(default="", max_length=65_536)
+
+
+def _verify_auth(authorization: str) -> str:
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    if FIREBASE_PROJECT_ID:
+        try:
+            claims = id_token.verify_firebase_token(
+                token, _google_req, audience=FIREBASE_PROJECT_ID
+            )
+            uid = claims.get("sub") if isinstance(claims, dict) else None
+            if uid:
+                return str(uid)
+        except Exception:
+            pass
+
+    if RUNNER_SECRET and hmac.compare_digest(token, RUNNER_SECRET):
+        return "static-secret"
+
+    raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _enforce_rate_limit(uid: str) -> None:
+    now = time.monotonic()
+    cutoff = now - 60.0
+    with _rate_lock:
+        bucket = _user_run_times.setdefault(uid, deque())
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= MAX_RUNS_PER_MINUTE:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded. Try again in a minute.")
+        bucket.append(now)
 
 
 def _truncate(text: str) -> str:
@@ -72,9 +119,8 @@ def health():
 
 @app.post("/run")
 def run_code(req: RunRequest, authorization: str = Header(default="")):
-    expected = f"Bearer {RUNNER_SECRET}"
-    if not RUNNER_SECRET or not hmac.compare_digest(authorization, expected):
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    uid = _verify_auth(authorization)
+    _enforce_rate_limit(uid)
 
     lang = req.language.strip().lower()
     with tempfile.TemporaryDirectory(prefix="codevean_") as tmp:
@@ -143,4 +189,4 @@ def run_code(req: RunRequest, authorization: str = Header(default="")):
                 "stdout": "",
                 "stderr": "Execution timed out (5s limit).",
                 "exitCode": 124,
-            }
+    }
